@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Duration;
 
 use apache_avro::schema_compatibility::SchemaCompatibility;
 use apache_avro::{from_avro_datum, from_value, to_avro_datum, to_value, Schema};
@@ -72,10 +73,15 @@ impl ConfluentAvroCodec {
     ) -> Result<Self, SchemaError> {
         let schema = Schema::parse_str(reader_schema_json)
             .map_err(|e| SchemaError::InvalidSchema(e.to_string()))?;
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| SchemaError::InvalidSchema(format!("Failed to build HTTP client: {e}")))?;
         Ok(Self {
             reader_schema: Arc::new(schema),
             schema_registry_url,
-            http_client: reqwest::Client::new(),
+            http_client,
             writer_schema_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
