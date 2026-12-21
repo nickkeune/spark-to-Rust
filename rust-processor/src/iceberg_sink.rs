@@ -525,6 +525,7 @@ impl IcebergSink {
             file.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
+        sync_dir(&partition_dir)?;
 
         let file_size_in_bytes = fs::metadata(&final_path)?.len() as i64;
         let min_event_id = rows
@@ -722,6 +723,7 @@ impl IcebergSink {
             f.sync_all()?;
         }
         fs::rename(&meta_tmp, &meta_final)?;
+        sync_dir(&meta_dir)?;
 
         let hint_final = meta_dir.join("version-hint.text");
         let hint_tmp = meta_dir.join(".version-hint.text.tmp");
@@ -731,8 +733,24 @@ impl IcebergSink {
             f.sync_all()?;
         }
         fs::rename(&hint_tmp, &hint_final)?;
+        sync_dir(&meta_dir)?;
         Ok(())
     }
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .with_context(|| format!("Failed to open directory {:?} for fsync", path))?
+            .sync_all()
+            .with_context(|| format!("Failed to fsync directory {:?}", path))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn generate_snapshot_id(previous: i64) -> i64 {
