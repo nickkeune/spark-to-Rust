@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use apache_avro::{Schema as AvroSchema, Writer as AvroWriter};
+use apache_avro::types::Value as AvroValue;
+use apache_avro::{Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
 use arrow_array::{
     Array, BooleanArray, Float32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
@@ -411,8 +412,11 @@ impl IcebergSink {
             .join(format!("v{version}.metadata.json"));
         let raw = fs::read_to_string(&meta_path)
             .with_context(|| format!("Failed to read Iceberg metadata {:?}", meta_path))?;
-        let parsed: TableMetadata = serde_json::from_str(&raw)
+        let mut parsed: TableMetadata = serde_json::from_str(&raw)
             .with_context(|| format!("Failed to parse Iceberg metadata {:?}", meta_path))?;
+        if parsed.active_data_files.is_empty() && parsed.current_snapshot_id > 0 {
+            parsed.active_data_files = discover_active_data_files_from_snapshot(&parsed)?;
+        }
         Ok((version, parsed))
     }
 
@@ -751,6 +755,138 @@ fn sync_dir(path: &Path) -> Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+fn strip_file_uri_prefix(path: &str) -> &str {
+    path.strip_prefix("file://").unwrap_or(path)
+}
+
+fn avro_record_field<'a>(value: &'a AvroValue, field_name: &str) -> Option<&'a AvroValue> {
+    if let AvroValue::Record(fields) = value {
+        fields.iter().find(|(k, _)| k == field_name).map(|(_, v)| v)
+    } else {
+        None
+    }
+}
+
+fn avro_as_str(value: &AvroValue) -> Option<&str> {
+    match value {
+        AvroValue::String(s) => Some(s.as_str()),
+        AvroValue::Union(_, inner) => avro_as_str(inner),
+        _ => None,
+    }
+}
+
+fn avro_as_i64(value: &AvroValue) -> Option<i64> {
+    match value {
+        AvroValue::Long(n) => Some(*n),
+        AvroValue::Int(n) => Some(i64::from(*n)),
+        AvroValue::Union(_, inner) => avro_as_i64(inner),
+        _ => None,
+    }
+}
+
+/// Discovers live data files from the current Iceberg snapshot's manifest-list and manifest Avro files.
+/// Used on cutover from Spark-written metadata where `x-active-data-files` is not present.
+fn discover_active_data_files_from_snapshot(
+    metadata: &TableMetadata,
+) -> Result<Vec<ActiveDataFile>> {
+    let Some(snapshot) = metadata
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == metadata.current_snapshot_id)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let manifest_list_path = strip_file_uri_prefix(&snapshot.manifest_list);
+    let list_file = File::open(manifest_list_path)
+        .with_context(|| format!("Failed to open manifest list {manifest_list_path}"))?;
+    let list_reader = AvroReader::new(list_file)?;
+
+    let mut manifest_paths = Vec::new();
+    for entry_res in list_reader {
+        let entry = entry_res?;
+        // Skip delete manifests (content == 1); keep data manifests (content == 0 or absent).
+        if avro_record_field(&entry, "content").and_then(avro_as_i64) == Some(1) {
+            continue;
+        }
+        if let Some(mp) = avro_record_field(&entry, "manifest_path").and_then(avro_as_str) {
+            manifest_paths.push(strip_file_uri_prefix(mp).to_string());
+        }
+    }
+
+    let mut discovered = Vec::new();
+    for manifest_path in manifest_paths {
+        let mf = File::open(&manifest_path)
+            .with_context(|| format!("Failed to open Iceberg manifest {manifest_path}"))?;
+        let mf_reader = AvroReader::new(mf)?;
+        for entry_res in mf_reader {
+            let entry = entry_res?;
+            // Iceberg manifest entry status: 0 = EXISTING, 1 = ADDED, 2 = DELETED.
+            if avro_record_field(&entry, "status").and_then(avro_as_i64) == Some(2) {
+                continue;
+            }
+            let Some(data_file) = avro_record_field(&entry, "data_file") else {
+                continue;
+            };
+            // Skip delete files (content != 0).
+            if avro_record_field(data_file, "content")
+                .and_then(avro_as_i64)
+                .unwrap_or(0)
+                != 0
+            {
+                continue;
+            }
+            let Some(raw_path) = avro_record_field(data_file, "file_path").and_then(avro_as_str)
+            else {
+                continue;
+            };
+            let file_path = strip_file_uri_prefix(raw_path).to_string();
+            let rows = read_parquet_file(Path::new(&file_path))?;
+            if rows.is_empty() {
+                continue;
+            }
+            let partition_day = avro_record_field(data_file, "partition")
+                .and_then(|p| avro_record_field(p, "rating_timestamp_day"))
+                .and_then(avro_as_i64)
+                .map(|d| d as i32)
+                .unwrap_or(rows[0].partition_day);
+            let record_count = avro_record_field(data_file, "record_count")
+                .and_then(avro_as_i64)
+                .unwrap_or(rows.len() as i64);
+            let file_size_in_bytes = avro_record_field(data_file, "file_size_in_bytes")
+                .and_then(avro_as_i64)
+                .unwrap_or_else(|| {
+                    fs::metadata(&file_path)
+                        .map(|m| m.len() as i64)
+                        .unwrap_or(0)
+                });
+            let min_event_id = rows
+                .iter()
+                .map(|r| r.event_id.as_str())
+                .min()
+                .unwrap_or_default()
+                .to_string();
+            let max_event_id = rows
+                .iter()
+                .map(|r| r.event_id.as_str())
+                .max()
+                .unwrap_or_default()
+                .to_string();
+
+            discovered.push(ActiveDataFile {
+                partition_day,
+                file_path,
+                record_count,
+                file_size_in_bytes,
+                min_event_id,
+                max_event_id,
+            });
+        }
+    }
+
+    Ok(discovered)
 }
 
 fn generate_snapshot_id(previous: i64) -> i64 {

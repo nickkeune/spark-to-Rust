@@ -262,6 +262,49 @@ fn iceberg_sink_idempotent_upsert_retries_and_cross_day_updates() {
     );
 }
 
+#[test]
+fn iceberg_sink_preserves_existing_files_on_spark_cutover_and_stale_version_hint() {
+    let dir = TempDir::new().expect("tempdir");
+    let sink = IcebergSink::new(dir.path(), "movie_ratings").expect("sink");
+
+    let r1 = transform_record(MovieRating {
+        event_id: "evt-100".into(),
+        user_id: "usr-100".into(),
+        movie_id: "mov-100".into(),
+        rating: 8.0,
+        rating_timestamp: 1_768_556_551, // 2026-01-16
+    });
+    sink.upsert_batch(&[r1]).expect("initial commit");
+
+    // Simulate Spark-written metadata: remove `x-active-data-files` and delete `version-hint.text`.
+    let meta_path = sink.table_root().join("metadata/v1.metadata.json");
+    let mut meta_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    meta_val
+        .as_object_mut()
+        .unwrap()
+        .remove("x-active-data-files");
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta_val).unwrap()).unwrap();
+    fs::remove_file(sink.table_root().join("metadata/version-hint.text")).unwrap();
+
+    // Next Rust batch should discover v1 + its live Parquet files from Avro manifests and write v2.
+    let r2 = transform_record(MovieRating {
+        event_id: "evt-200".into(),
+        user_id: "usr-200".into(),
+        movie_id: "mov-200".into(),
+        rating: 5.5,
+        rating_timestamp: 1_768_556_600, // 2026-01-16
+    });
+    let stats = sink.upsert_batch(&[r2]).expect("post-cutover commit");
+    assert_eq!(stats.metadata_version, 2);
+    assert_eq!(stats.records_inserted, 1);
+
+    let all_rows = sink.read_all_records().expect("read all");
+    assert_eq!(all_rows.len(), 2);
+    assert!(all_rows.iter().any(|r| r.event_id == "evt-100"));
+    assert!(all_rows.iter().any(|r| r.event_id == "evt-200"));
+}
+
 #[tokio::test]
 async fn health_server_probes_and_graceful_readiness_drain() {
     let state = HealthState::new();

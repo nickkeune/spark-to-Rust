@@ -64,8 +64,8 @@ fn main() {
     });
     assert_eq!(wire_bytes[0], CONFLUENT_MAGIC_BYTE);
     assert_eq!(&wire_bytes[1..5], &42_i32.to_be_bytes());
-    let (decoded_id, avro_slice) =
-        ConfluentAvroCodec::strip_wire_header(&wire_bytes).unwrap_or_else(|e| {
+    let (decoded_id, avro_slice) = ConfluentAvroCodec::strip_wire_header(&wire_bytes)
+        .unwrap_or_else(|e| {
             eprintln!("ERROR: Wire header parse failed: {e}");
             process::exit(1);
         });

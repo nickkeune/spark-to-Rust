@@ -186,9 +186,10 @@ async fn decode_with_registry_retry(
         attempt += 1;
         match codec.decode(payload).await {
             Ok(res) => return Ok(res),
-            Err(err @ (SchemaError::RegistryRequest { .. } | SchemaError::RegistryHttpStatus { .. }))
-                if attempt < MAX_ATTEMPTS =>
-            {
+            Err(
+                err
+                @ (SchemaError::RegistryRequest { .. } | SchemaError::RegistryHttpStatus { .. }),
+            ) if attempt < MAX_ATTEMPTS => {
                 let delay = Duration::from_millis(250 * (1u64 << (attempt - 1)));
                 warn!(attempt, delay_ms = delay.as_millis(), error = %err, "Retrying Schema Registry lookup");
                 tokio::select! {
