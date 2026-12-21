@@ -207,14 +207,9 @@ impl IcebergSink {
         }
 
         // Determine which existing data files need to be rewritten:
-        // 1. Any file in a partition touched by incoming records.
-        // 2. Any file whose [min_event_id, max_event_id] range overlaps an incoming event_id
-        //    (handles cross-day timestamp updates while preserving exact MERGE INTO semantics).
-        let mut touched_partitions: BTreeMap<i32, ()> = BTreeMap::new();
-        for rec in incoming_by_id.values() {
-            touched_partitions.insert(rec.partition_day, ());
-        }
-
+        // Only load and rewrite files whose [min_event_id, max_event_id] range overlaps an
+        // incoming event_id. Non-overlapping files stay untouched so pure inserts stay bounded
+        // to O(batch_size) memory instead of reloading an entire day's traffic.
         let mut untouched_files: Vec<ActiveDataFile> = Vec::new();
         let mut merged_by_partition: BTreeMap<i32, BTreeMap<String, EnrichedMovieRating>> =
             BTreeMap::new();
@@ -224,7 +219,7 @@ impl IcebergSink {
                 .keys()
                 .any(|id| id >= &file.min_event_id && id <= &file.max_event_id);
 
-            if touched_partitions.contains_key(&file.partition_day) || overlaps_incoming_id {
+            if overlaps_incoming_id {
                 let existing_rows = read_parquet_file(Path::new(&file.file_path))?;
                 let part_map = merged_by_partition.entry(file.partition_day).or_default();
                 for row in existing_rows {
