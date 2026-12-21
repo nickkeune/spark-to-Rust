@@ -1,0 +1,6 @@
+apiVersion: v2
+name: movie-ratings-processor
+description: Rust Kafka-to-Iceberg stream processor migrating Spark Structured Streaming MovieRatingsStream
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

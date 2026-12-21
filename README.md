@@ -12,6 +12,7 @@ The output table is partitioned by `days(rating_timestamp)` (leveraging [Iceberg
 - [Dependency management](#dependency-management)
 - [Running instructions](#running-instructions)
 - [Table internal maintenance](#table-internal-maintenance)
+- [Rust Stream Processor & Kubernetes Deployment](#rust-stream-processor--kubernetes-deployment)
 
 ## Data Architecture
 <img width="1731" alt="image" src="docs/architecture.png" />
@@ -53,3 +54,11 @@ $ make pyspark
 The streaming microbatches can produce many small files and constant table snapshots.
 
 In order to tackle these issues, the recommended Iceberg table maintenance operations can be used, [see doc](https://iceberg.apache.org/docs/latest/spark-structured-streaming/#maintenance-for-streaming-tables).
+
+## Rust Stream Processor & Kubernetes Deployment
+A drop-in Rust stream processor (`rust-processor/`) migrates the Spark Structured Streaming job to a Kubernetes-native service while keeping the Kafka topic (`movie.ratings.v1`), Confluent Avro wire format (`movie.ratings.v1-value`), Iceberg table (`movie_ratings` partitioned by `days(rating_timestamp)`), and data path identical:
+
+* **Inventory & Consumer Contract**: [`docs/inventory-and-contract.md`](docs/inventory-and-contract.md)
+* **Migration & Rollback Runbook**: [`docs/migration-runbook.md`](docs/migration-runbook.md)
+* **Kubernetes / Helm Deployment**: [`deploy/helm/movie-ratings-processor/`](deploy/helm/movie-ratings-processor/) and [`deploy/k8s/deployment.yaml`](deploy/k8s/deployment.yaml)
+* **Local commands**: `make rust-test`, `make rust-schema-check`, `make rust-run`, `make rust-docker-build`

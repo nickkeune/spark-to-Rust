@@ -68,3 +68,25 @@ streaming-app-run: # Run Spark Structured streaming app locally.
 	uv run spark-submit \
 	$(SPARK_ARGS) \
 	movie_ratings_streaming/entrypoint.py
+
+.PHONY: rust-build
+rust-build: # Build the Rust stream processor.
+	cargo build --manifest-path rust-processor/Cargo.toml --release
+
+.PHONY: rust-test
+rust-test: # Run Rust unit and integration tests.
+	cargo test --manifest-path rust-processor/Cargo.toml --all-targets
+
+.PHONY: rust-schema-check
+rust-schema-check: # Run Avro & Iceberg schema compatibility check.
+	cargo run --manifest-path rust-processor/Cargo.toml --bin schema-compat-check -- \
+		schemas/baseline/movie-ratings-avro-schema.avsc \
+		movie_ratings_streaming/config/movie-ratings-avro-schema.avsc
+
+.PHONY: rust-run
+rust-run: # Run Rust stream processor locally against Docker Kafka & local Iceberg warehouse.
+	cargo run --manifest-path rust-processor/Cargo.toml --bin movie-ratings-processor
+
+.PHONY: rust-docker-build
+rust-docker-build: # Build container image for the Rust stream processor.
+	docker build -f rust-processor/Dockerfile -t movie-ratings-processor:0.1.0 .

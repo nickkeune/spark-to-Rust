@@ -1,0 +1,58 @@
+replicaCount: 1
+
+image:
+  repository: movie-ratings-processor
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+
+config:
+  kafkaBootstrapServers: "broker:29092"
+  kafkaTopic: "movie.ratings.v1"
+  kafkaGroupId: "movie-ratings-processor"
+  kafkaAutoOffsetReset: "earliest"
+  schemaRegistryUrl: "http://schema-registry:8081"
+  useSchemaRegistry: "true"
+  icebergWarehousePath: "/data/iceberg-warehouse"
+  icebergTableName: "movie_ratings"
+  batchFlushIntervalSecs: "60"
+  batchMaxRecords: "10000"
+  rustLog: "info"
+
+service:
+  port: 8080
+
+terminationGracePeriodSeconds: 90
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+persistence:
+  enabled: true
+  existingClaim: "iceberg-warehouse-pvc"
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
