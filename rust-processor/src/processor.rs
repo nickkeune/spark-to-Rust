@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rdkafka::client::ClientContext;
@@ -15,7 +16,7 @@ use tracing::{error, info, warn};
 use crate::config::ProcessorConfig;
 use crate::health::HealthState;
 use crate::iceberg_sink::IcebergSink;
-use crate::schema::ConfluentAvroCodec;
+use crate::schema::{ConfluentAvroCodec, MovieRating, SchemaError};
 use crate::transform::{transform_record, PartitionedBatch};
 
 /// Custom `rdkafka` consumer context that notifies the processor loop on partition revocations
@@ -131,7 +132,7 @@ pub async fn run_processor(
                             continue;
                         };
 
-                        match codec.decode(payload).await {
+                        match decode_with_registry_retry(&codec, payload, &mut shutdown_rx).await {
                             Ok((_schema_id, rating)) => {
                                 health.messages_consumed_total.fetch_add(1, Ordering::Relaxed);
                                 let enriched = transform_record(rating);
@@ -141,6 +142,18 @@ pub async fn run_processor(
                                 if batch.len() >= config.batch_max_records {
                                     flush_and_commit(&consumer, &config.kafka_topic, &sink, &mut batch, &health).await?;
                                 }
+                            }
+                            Err(e @ (SchemaError::RegistryRequest { .. } | SchemaError::RegistryHttpStatus { .. })) => {
+                                health.decode_errors_total.fetch_add(1, Ordering::Relaxed);
+                                error!(
+                                    partition,
+                                    offset,
+                                    error = %e,
+                                    "Schema Registry lookup failed after retries; halting without advancing offsets"
+                                );
+                                health.set_ready(false);
+                                health.set_alive(false);
+                                return Err(e.into());
                             }
                             Err(e) => {
                                 health.decode_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -158,6 +171,34 @@ pub async fn run_processor(
 
     health.set_alive(false);
     Ok(())
+}
+
+/// Decodes a Confluent Avro message, retrying transient Schema Registry failures with
+/// bounded backoff before failing so offsets never advance past valid ratings.
+async fn decode_with_registry_retry(
+    codec: &ConfluentAvroCodec,
+    payload: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<(i32, MovieRating), SchemaError> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match codec.decode(payload).await {
+            Ok(res) => return Ok(res),
+            Err(err @ (SchemaError::RegistryRequest { .. } | SchemaError::RegistryHttpStatus { .. }))
+                if attempt < MAX_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                warn!(attempt, delay_ms = delay.as_millis(), error = %err, "Retrying Schema Registry lookup");
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return Err(err),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Flushes the accumulated `PartitionedBatch` to Iceberg and commits Kafka offsets synchronously
