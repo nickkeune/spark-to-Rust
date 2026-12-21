@@ -1,10 +1,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
+
+const MAX_CONCURRENT_HEALTH_CONNECTIONS: usize = 64;
+const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared liveness, readiness, and Prometheus counter state for K8s probes and observability.
 #[derive(Debug, Default)]
@@ -84,6 +88,7 @@ pub async fn serve_health(
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&bind_addr).await?;
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_CONNECTIONS));
     info!(addr = %bind_addr, "Health/metrics HTTP server listening");
 
     loop {
@@ -97,12 +102,21 @@ pub async fn serve_health(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((mut stream, _peer)) => {
+                        let permit = match Arc::clone(&conn_limit).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                warn!("Rejecting health probe connection: max concurrent connections reached");
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let state = Arc::clone(&state);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let mut buf = [0u8; 1024];
-                            let n = match stream.read(&mut buf).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => n,
+                            let n = match tokio::time::timeout(HEALTH_IO_TIMEOUT, stream.read(&mut buf)).await {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                                Ok(Ok(n)) => n,
                             };
                             let req = String::from_utf8_lossy(&buf[..n]);
                             let path = req
@@ -138,7 +152,11 @@ pub async fn serve_health(
                                 "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
-                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = tokio::time::timeout(
+                                HEALTH_IO_TIMEOUT,
+                                stream.write_all(response.as_bytes()),
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
