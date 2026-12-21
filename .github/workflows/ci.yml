@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  rust-processor:
+    name: Rust Build, Lint & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-processor
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-processor
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --all-targets
+
+  schema-compatibility:
+    name: Avro & Iceberg Schema Compatibility
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-processor
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-processor
+
+      - name: Verify Avro BACKWARD compatibility, Confluent wire format, and Iceberg schema contract
+        run: |
+          cargo run --bin schema-compat-check -- \
+            ../schemas/baseline/movie-ratings-avro-schema.avsc \
+            ../movie_ratings_streaming/config/movie-ratings-avro-schema.avsc
+
+      - name: Check live Schema Registry compatibility (when SCHEMA_REGISTRY_URL is configured)
+        if: ${{ vars.SCHEMA_REGISTRY_URL != '' }}
+        env:
+          SCHEMA_REGISTRY_URL: ${{ vars.SCHEMA_REGISTRY_URL }}
+        run: |
+          PAYLOAD=$(jq -Rs '{schema: .}' ../movie_ratings_streaming/config/movie-ratings-avro-schema.avsc)
+          RESP=$(curl -sSf -X POST \
+            -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+            --data "$PAYLOAD" \
+            "${SCHEMA_REGISTRY_URL}/compatibility/subjects/movie.ratings.v1-value/versions/latest")
+          echo "Schema Registry compatibility response: $RESP"
+          echo "$RESP" | jq -e '.is_compatible == true'
+
+  k8s-validation:
+    name: Kubernetes & Helm Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart
+        run: helm lint deploy/helm/movie-ratings-processor
+
+      - name: Render Helm templates (production + shadow values)
+        run: |
+          helm template movie-ratings-processor deploy/helm/movie-ratings-processor > /dev/null
+          helm template movie-ratings-shadow deploy/helm/movie-ratings-processor \
+            --set config.kafkaGroupId=movie-ratings-rust-shadow \
+            --set config.icebergTableName=movie_ratings_shadow > /dev/null
+
+      - name: Validate plain Kubernetes manifests YAML
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -c '
+          import glob, yaml
+          for path in sorted(glob.glob("deploy/k8s/*.yaml")):
+              with open(path) as f:
+                  docs = list(yaml.safe_load_all(f))
+              assert docs, f"Empty YAML: {path}"
+              print(f"OK: {path} ({len(docs)} documents)")
+          '

@@ -1,0 +1,135 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: movie-ratings-processor
+  labels:
+    app.kubernetes.io/name: movie-ratings-processor
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: movie-ratings-processor
+  labels:
+    app.kubernetes.io/name: movie-ratings-processor
+data:
+  TZ: "UTC"
+  KAFKA_BOOTSTRAP_SERVERS: "broker:29092"
+  KAFKA_TOPIC: "movie.ratings.v1"
+  KAFKA_GROUP_ID: "movie-ratings-processor"
+  KAFKA_AUTO_OFFSET_RESET: "earliest"
+  SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
+  USE_SCHEMA_REGISTRY: "true"
+  ICEBERG_WAREHOUSE_PATH: "/data/iceberg-warehouse"
+  ICEBERG_TABLE_NAME: "movie_ratings"
+  BATCH_FLUSH_INTERVAL_SECS: "60"
+  BATCH_MAX_RECORDS: "10000"
+  HEALTH_BIND_ADDR: "0.0.0.0:8080"
+  RUST_LOG: "info"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: movie-ratings-processor
+  labels:
+    app.kubernetes.io/name: movie-ratings-processor
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: movie-ratings-processor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: movie-ratings-processor
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: movie-ratings-processor
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: processor
+          image: movie-ratings-processor:0.1.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: movie-ratings-processor
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: iceberg-warehouse
+              mountPath: /data/iceberg-warehouse
+      volumes:
+        - name: iceberg-warehouse
+          persistentVolumeClaim:
+            claimName: iceberg-warehouse-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: movie-ratings-processor
+  labels:
+    app.kubernetes.io/name: movie-ratings-processor
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: movie-ratings-processor
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: movie-ratings-processor
+  labels:
+    app.kubernetes.io/name: movie-ratings-processor
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: movie-ratings-processor

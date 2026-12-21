@@ -1,0 +1,13 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "movie-ratings-processor.fullname" . }}
+  labels:
+    {{- include "movie-ratings-processor.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "movie-ratings-processor.selectorLabels" . | nindent 6 }}
+{{- end }}
