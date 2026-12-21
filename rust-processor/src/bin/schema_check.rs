@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
+use std::io::Cursor;
 use std::process;
 
+use apache_avro::{from_avro_datum, from_value, Schema};
 use movie_ratings_processor::iceberg_sink::IcebergSink;
 use movie_ratings_processor::schema::{
     check_backward_compatibility, ConfluentAvroCodec, MovieRating, CONFLUENT_MAGIC_BYTE,
@@ -38,9 +40,15 @@ fn main() {
         process::exit(1);
     }
 
-    // 2. Verify Confluent Avro wire-format byte round-trip compatibility.
-    let codec = ConfluentAvroCodec::new(&candidate_json, None).unwrap_or_else(|e| {
-        eprintln!("ERROR: Failed to initialize ConfluentAvroCodec: {e}");
+    // 2. Verify Confluent Avro wire-format byte round-trip compatibility:
+    // encode with the baseline writer schema and decode using the candidate reader schema
+    // so backward-compatible additions (e.g., optional fields with defaults) succeed.
+    let baseline_codec = ConfluentAvroCodec::new(&baseline_json, None).unwrap_or_else(|e| {
+        eprintln!("ERROR: Failed to initialize baseline ConfluentAvroCodec: {e}");
+        process::exit(1);
+    });
+    let candidate_schema = Schema::parse_str(&candidate_json).unwrap_or_else(|e| {
+        eprintln!("ERROR: Failed to parse candidate schema: {e}");
         process::exit(1);
     });
     let sample = MovieRating {
@@ -50,19 +58,32 @@ fn main() {
         rating: 8.5,
         rating_timestamp: 1_768_556_551,
     };
-    let wire_bytes = codec.encode(42, &sample).unwrap_or_else(|e| {
+    let wire_bytes = baseline_codec.encode(42, &sample).unwrap_or_else(|e| {
         eprintln!("ERROR: Confluent Avro encode failed: {e}");
         process::exit(1);
     });
     assert_eq!(wire_bytes[0], CONFLUENT_MAGIC_BYTE);
     assert_eq!(&wire_bytes[1..5], &42_i32.to_be_bytes());
-    let (decoded_id, decoded) = codec
-        .decode_with_local_schema(&wire_bytes)
-        .unwrap_or_else(|e| {
-            eprintln!("ERROR: Confluent Avro decode failed: {e}");
+    let (decoded_id, avro_slice) =
+        ConfluentAvroCodec::strip_wire_header(&wire_bytes).unwrap_or_else(|e| {
+            eprintln!("ERROR: Wire header parse failed: {e}");
             process::exit(1);
         });
     assert_eq!(decoded_id, 42);
+    let mut cursor = Cursor::new(avro_slice);
+    let avro_val = from_avro_datum(
+        baseline_codec.reader_schema(),
+        &mut cursor,
+        Some(&candidate_schema),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("ERROR: Candidate schema failed to read baseline Avro datum: {e}");
+        process::exit(1);
+    });
+    let decoded = from_value::<MovieRating>(&avro_val).unwrap_or_else(|e| {
+        eprintln!("ERROR: Failed to deserialize decoded Avro value into MovieRating: {e}");
+        process::exit(1);
+    });
     assert_eq!(decoded, sample);
 
     // 3. Verify Iceberg output Arrow schema contract (exact 6 columns + PARQUET:field_id).
