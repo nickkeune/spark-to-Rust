@@ -363,16 +363,41 @@ impl IcebergSink {
     }
 
     pub fn current_metadata_version(&self) -> Result<i64> {
-        let hint_path = self.table_root.join("metadata").join("version-hint.text");
-        if !hint_path.exists() {
-            return Ok(0);
+        let meta_dir = self.table_root.join("metadata");
+        let hint_path = meta_dir.join("version-hint.text");
+        let mut latest_version = if hint_path.exists() {
+            let content = fs::read_to_string(&hint_path)
+                .with_context(|| format!("Failed to read {:?}", hint_path))?;
+            content
+                .trim()
+                .parse::<i64>()
+                .with_context(|| format!("Invalid version-hint.text content: {:?}", content))?
+        } else {
+            0
+        };
+
+        // Hadoop catalog treats version-hint.text as an advisory hint; scan metadata/ for any
+        // newer v<N>.metadata.json files so we never overwrite an already-committed snapshot.
+        if meta_dir.exists() {
+            for entry in fs::read_dir(&meta_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(num_str) = name_str
+                    .strip_prefix('v')
+                    .and_then(|s| s.strip_suffix(".metadata.json"))
+                {
+                    if let Ok(ver) = num_str.parse::<i64>() {
+                        if ver > latest_version {
+                            latest_version = ver;
+                        }
+                    }
+                }
+            }
         }
-        let content = fs::read_to_string(&hint_path)
-            .with_context(|| format!("Failed to read {:?}", hint_path))?;
-        content
-            .trim()
-            .parse::<i64>()
-            .with_context(|| format!("Invalid version-hint.text content: {:?}", content))
+        Ok(latest_version)
     }
 
     fn load_or_init_metadata(&self) -> Result<(i64, TableMetadata)> {
